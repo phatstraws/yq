@@ -21,6 +21,9 @@ type tomlDecoder struct {
 	rootMap          *CandidateNode
 	pendingComments  []string // Head comments collected from Comment nodes
 	firstContentSeen bool     // Track if we've processed the first non-comment node
+	data             []byte
+	line             int
+	lineOffset       int
 }
 
 func NewTomlDecoder() Decoder {
@@ -37,7 +40,10 @@ func (dec *tomlDecoder) Init(reader io.Reader) error {
 	if err != nil {
 		return err
 	}
-	dec.parser.Reset(buf.Bytes())
+	dec.data = buf.Bytes()
+	dec.line = 1
+	dec.lineOffset = 0
+	dec.parser.Reset(dec.data)
 	dec.rootMap = &CandidateNode{
 		Kind: MappingNode,
 		Tag:  "!!map",
@@ -58,6 +64,25 @@ func (dec *tomlDecoder) attachOrphanedCommentsToNode(tableNodeValue *CandidateNo
 		}
 		dec.pendingComments = make([]string, 0)
 	}
+}
+
+func (dec *tomlDecoder) lineOf(key *toml.Node) int {
+	offset := int(key.Raw.Offset)
+	dec.line += bytes.Count(dec.data[dec.lineOffset:offset], []byte{'\n'})
+	dec.lineOffset = offset
+	return dec.line
+}
+
+func (dec *tomlDecoder) setLine(c Context, path []interface{}, line int) error {
+	readOp := createTraversalTree(path, traversePreferences{DontAutoCreate: true}, false)
+	result, err := dec.d.GetMatchingNodes(c, readOp)
+	if err != nil {
+		return err
+	}
+	if result.MatchingNodes.Len() > 0 {
+		result.MatchingNodes.Front().Value.(*CandidateNode).Line = line
+	}
+	return nil
 }
 
 func (dec *tomlDecoder) getFullPath(tomlNode *toml.Node) []interface{} {
@@ -338,6 +363,7 @@ func (dec *tomlDecoder) processTopLevelNode(currentNode *toml.Node) (bool, error
 func (dec *tomlDecoder) processTable(currentNode *toml.Node) (bool, error) {
 	log.Debug("Enter processTable")
 	child := currentNode.Child()
+	line := dec.lineOf(child)
 	fullPath := dec.getFullPath(child)
 	log.Debugf("fullpath: %v", fullPath)
 
@@ -403,7 +429,7 @@ func (dec *tomlDecoder) processTable(currentNode *toml.Node) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return runAgainstCurrentExp, nil
+	return runAgainstCurrentExp, dec.setLine(c, fullPath, line)
 }
 
 func (dec *tomlDecoder) arrayAppend(context Context, path []interface{}, rhsNode *CandidateNode) error {
@@ -431,6 +457,7 @@ func (dec *tomlDecoder) arrayAppend(context Context, path []interface{}, rhsNode
 func (dec *tomlDecoder) processArrayTable(currentNode *toml.Node) (bool, error) {
 	log.Debug("Enter processArrayTable")
 	child := currentNode.Child()
+	line := dec.lineOf(child)
 	fullPath := dec.getFullPath(child)
 	log.Debugf("Fullpath: %v", fullPath)
 
@@ -508,8 +535,11 @@ func (dec *tomlDecoder) processArrayTable(currentNode *toml.Node) (bool, error) 
 
 	// += function
 	err = dec.arrayAppend(c, fullPath, tableNodeValue)
+	if err != nil {
+		return false, err
+	}
 
-	return runAgainstCurrentExp, err
+	return runAgainstCurrentExp, dec.setLine(c, append(fullPath, -1), line)
 }
 
 // if fullPath points to an array of maps rather than a map

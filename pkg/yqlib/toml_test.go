@@ -379,7 +379,38 @@ var expectedCommentBeforeInlineTable = `t:
     o: true
 `
 
+var rtSplitTableOrder = `[package]
+name = "demo"
+
+[dependencies]
+dirs = "6"
+
+[target."cfg(unix)".dependencies]
+xattr = "1"
+
+[dependencies.clap]
+version = "4.5.*"
+
+[[bin]]
+name = "demo"
+`
+
 var tomlScenarios = []formatScenario{
+	{
+		skipDoc:      true,
+		description:  "Issue #2853: roundtrip keeps the source order of split tables",
+		input:        rtSplitTableOrder,
+		expected:     rtSplitTableOrder,
+		scenarioType: "roundtrip",
+	},
+	{
+		skipDoc:      true,
+		description:  "Issue #2853: reordered keys still set the table order",
+		input:        "[b]\nx = 1\n\n[a]\ny = 2\n",
+		expression:   "sort_keys(.)",
+		expected:     "[a]\ny = 2\n\n[b]\nx = 1\n",
+		scenarioType: "roundtrip",
+	},
 	{
 		skipDoc:      true,
 		description:  "blank",

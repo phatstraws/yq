@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/fatih/color"
@@ -14,6 +15,95 @@ import (
 type tomlEncoder struct {
 	wroteRootAttr bool // Track if we wrote root-level attributes before tables
 	prefs         TomlPreferences
+	sections      *tomlSections
+}
+
+type tomlSection struct {
+	index        int
+	line         int
+	checkBlank   bool
+	endsWithAttr bool
+	body         bytes.Buffer
+}
+
+type tomlSections struct {
+	list []*tomlSection
+}
+
+func (s *tomlSections) Write(p []byte) (int, error) {
+	return s.list[len(s.list)-1].body.Write(p)
+}
+
+func (s *tomlSections) writeTo(w io.Writer, keepSourceOrder bool) error {
+	order := append([]*tomlSection{}, s.list...)
+	if keepSourceOrder {
+		slots := make([]int, 0, len(order))
+		for i, section := range order {
+			if section.line > 0 {
+				slots = append(slots, i)
+			}
+		}
+		sorted := make([]*tomlSection, len(slots))
+		for i, slot := range slots {
+			sorted[i] = order[slot]
+		}
+		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].line < sorted[j].line })
+		for i, slot := range slots {
+			order[slot] = sorted[i]
+		}
+	}
+	for i, section := range order {
+		moved := i > 0 && order[i-1].index != section.index-1
+		if i > 0 && (section.checkBlank || moved) && order[i-1].endsWithAttr {
+			if _, err := w.Write([]byte("\n")); err != nil {
+				return err
+			}
+		}
+		if _, err := w.Write(section.body.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tomlSourceLine(node *CandidateNode) int {
+	if node.EncodeHint == EncodeHintSeparateBlock {
+		return node.Line
+	}
+	return 0
+}
+
+func tomlKeepsSourceOrder(node *CandidateNode) (int, bool) {
+	first := tomlSourceLine(node)
+	previous := 0
+	for i, child := range node.Content {
+		if node.Kind == MappingNode && i%2 == 0 {
+			continue
+		}
+		line, ok := tomlKeepsSourceOrder(child)
+		if !ok {
+			return 0, false
+		}
+		if line == 0 {
+			continue
+		}
+		if line < previous {
+			return 0, false
+		}
+		previous = line
+		if first == 0 || line < first {
+			first = line
+		}
+	}
+	return first, true
+}
+
+func (te *tomlEncoder) startSection(node *CandidateNode, checkBlank bool) {
+	te.sections.list[len(te.sections.list)-1].endsWithAttr = te.wroteRootAttr
+	if checkBlank {
+		te.wroteRootAttr = false
+	}
+	te.sections.list = append(te.sections.list, &tomlSection{index: len(te.sections.list), line: tomlSourceLine(node), checkBlank: checkBlank})
 }
 
 func NewTomlEncoder() Encoder {
@@ -127,7 +217,16 @@ func (te *tomlEncoder) formatScalar(node *CandidateNode) string {
 
 func (te *tomlEncoder) encodeRootMapping(w io.Writer, node *CandidateNode) error {
 	te.wroteRootAttr = false // Reset state
+	te.sections = &tomlSections{list: []*tomlSection{{}}}
+	if err := te.encodeRootSections(te.sections, node); err != nil {
+		return err
+	}
+	te.sections.list[len(te.sections.list)-1].endsWithAttr = te.wroteRootAttr
+	_, keepSourceOrder := tomlKeepsSourceOrder(node)
+	return te.sections.writeTo(w, keepSourceOrder)
+}
 
+func (te *tomlEncoder) encodeRootSections(w io.Writer, node *CandidateNode) error {
 	// Write root head comment if present (at the very beginning, no leading blank line)
 	if node.HeadComment != "" {
 		if err := te.writeComment(w, node.HeadComment); err != nil {
@@ -184,13 +283,8 @@ func (te *tomlEncoder) encodeTopLevelEntry(w io.Writer, path []string, node *Can
 		if allMaps {
 			key := path[len(path)-1]
 			quotedKey := tomlKey(key)
-			if te.wroteRootAttr {
-				if _, err := w.Write([]byte("\n")); err != nil {
-					return err
-				}
-				te.wroteRootAttr = false
-			}
-			for _, it := range node.Content {
+			for i, it := range node.Content {
+				te.startSection(it, i == 0)
 				if _, err := w.Write([]byte("[[" + quotedKey + "]]\n")); err != nil {
 					return err
 				}
@@ -487,14 +581,7 @@ func (te *tomlEncoder) writeInlineTableAttribute(w io.Writer, key string, m *Can
 }
 
 func (te *tomlEncoder) writeTableHeader(w io.Writer, path []string, m *CandidateNode) error {
-	// Add blank line before table header (or before comment if present) if we wrote root attributes
-	needsBlankLine := te.wroteRootAttr
-	if needsBlankLine {
-		if _, err := w.Write([]byte("\n")); err != nil {
-			return err
-		}
-		te.wroteRootAttr = false // Only add once
-	}
+	te.startSection(m, true)
 
 	// Write head comment before the table header
 	if m.HeadComment != "" {
@@ -558,13 +645,8 @@ func (te *tomlEncoder) encodeSeparateMapping(w io.Writer, path []string, m *Cand
 			// If sequence of maps, emit [[path.k]] per element
 			if isTomlArrayOfTables(v) {
 				key := tomlDottedKey(append(append([]string{}, path...), k))
-				if te.wroteRootAttr {
-					if _, err := w.Write([]byte("\n")); err != nil {
-						return err
-					}
-					te.wroteRootAttr = false
-				}
-				for _, it := range v.Content {
+				for i, it := range v.Content {
+					te.startSection(it, i == 0)
 					if _, err := w.Write([]byte("[[" + key + "]]\n")); err != nil {
 						return err
 					}
@@ -622,6 +704,7 @@ func (te *tomlEncoder) encodeMappingBodyWithPath(w io.Writer, path []string, m *
 			if isTomlArrayOfTables(v) {
 				dotted := tomlDottedKey(append(append([]string{}, path...), k))
 				for _, it := range v.Content {
+					te.startSection(it, false)
 					if _, err := w.Write([]byte("[[" + dotted + "]]\n")); err != nil {
 						return err
 					}
