@@ -16,6 +16,12 @@ type tomlEncoder struct {
 	wroteRootAttr bool // Track if we wrote root-level attributes before tables
 	prefs         TomlPreferences
 	sections      *tomlSections
+	owners        []tomlOwner
+}
+
+type tomlOwner struct {
+	seq   *CandidateNode
+	index int
 }
 
 type tomlSection struct {
@@ -23,6 +29,8 @@ type tomlSection struct {
 	line         int
 	checkBlank   bool
 	endsWithAttr bool
+	element      bool
+	owners       []tomlOwner
 	body         bytes.Buffer
 }
 
@@ -34,23 +42,49 @@ func (s *tomlSections) Write(p []byte) (int, error) {
 	return s.list[len(s.list)-1].body.Write(p)
 }
 
-func (s *tomlSections) writeTo(w io.Writer, keepSourceOrder bool) error {
-	order := append([]*tomlSection{}, s.list...)
-	if keepSourceOrder {
-		slots := make([]int, 0, len(order))
-		for i, section := range order {
-			if section.line > 0 {
-				slots = append(slots, i)
+func (s *tomlSections) sourceOrder() []*tomlSection {
+	groups := make([][]*tomlSection, 0, len(s.list))
+	for i, section := range s.list {
+		if i == 0 || section.line > 0 {
+			groups = append(groups, []*tomlSection{section})
+		} else {
+			groups[len(groups)-1] = append(groups[len(groups)-1], section)
+		}
+	}
+	sortable := groups[1:]
+	sort.SliceStable(sortable, func(i, j int) bool { return sortable[i][0].line < sortable[j][0].line })
+	order := make([]*tomlSection, 0, len(s.list))
+	for _, group := range groups {
+		order = append(order, group...)
+	}
+	if !tomlOwnersValid(order) {
+		return s.list
+	}
+	return order
+}
+
+func tomlOwnersValid(order []*tomlSection) bool {
+	last := map[*CandidateNode]int{}
+	for _, section := range order {
+		for i, owner := range section.owners {
+			current, seen := last[owner.seq]
+			if section.element && i == len(section.owners)-1 {
+				if (seen && current != owner.index-1) || (!seen && owner.index != 0) {
+					return false
+				}
+				last[owner.seq] = owner.index
+			} else if !seen || current != owner.index {
+				return false
 			}
 		}
-		sorted := make([]*tomlSection, len(slots))
-		for i, slot := range slots {
-			sorted[i] = order[slot]
-		}
-		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].line < sorted[j].line })
-		for i, slot := range slots {
-			order[slot] = sorted[i]
-		}
+	}
+	return true
+}
+
+func (s *tomlSections) writeTo(w io.Writer, keepSourceOrder bool) error {
+	order := s.list
+	if keepSourceOrder {
+		order = s.sourceOrder()
 	}
 	for i, section := range order {
 		moved := i > 0 && order[i-1].index != section.index-1
@@ -103,7 +137,22 @@ func (te *tomlEncoder) startSection(node *CandidateNode, checkBlank bool) {
 	if checkBlank {
 		te.wroteRootAttr = false
 	}
-	te.sections.list = append(te.sections.list, &tomlSection{index: len(te.sections.list), line: tomlSourceLine(node), checkBlank: checkBlank})
+	te.sections.list = append(te.sections.list, &tomlSection{
+		index:      len(te.sections.list),
+		line:       tomlSourceLine(node),
+		checkBlank: checkBlank,
+		owners:     append([]tomlOwner{}, te.owners...),
+	})
+}
+
+func (te *tomlEncoder) startArrayElement(seq *CandidateNode, index int, checkBlank bool) {
+	te.owners = append(te.owners, tomlOwner{seq: seq, index: index})
+	te.startSection(seq.Content[index], checkBlank)
+	te.sections.list[len(te.sections.list)-1].element = true
+}
+
+func (te *tomlEncoder) endArrayElement() {
+	te.owners = te.owners[:len(te.owners)-1]
 }
 
 func NewTomlEncoder() Encoder {
@@ -218,6 +267,7 @@ func (te *tomlEncoder) formatScalar(node *CandidateNode) string {
 func (te *tomlEncoder) encodeRootMapping(w io.Writer, node *CandidateNode) error {
 	te.wroteRootAttr = false // Reset state
 	te.sections = &tomlSections{list: []*tomlSection{{}}}
+	te.owners = nil
 	if err := te.encodeRootSections(te.sections, node); err != nil {
 		return err
 	}
@@ -284,13 +334,14 @@ func (te *tomlEncoder) encodeTopLevelEntry(w io.Writer, path []string, node *Can
 			key := path[len(path)-1]
 			quotedKey := tomlKey(key)
 			for i, it := range node.Content {
-				te.startSection(it, i == 0)
+				te.startArrayElement(node, i, i == 0)
 				if _, err := w.Write([]byte("[[" + quotedKey + "]]\n")); err != nil {
 					return err
 				}
 				if err := te.encodeMappingBodyWithPath(w, []string{key}, it); err != nil {
 					return err
 				}
+				te.endArrayElement()
 			}
 			return nil
 		}
@@ -646,13 +697,14 @@ func (te *tomlEncoder) encodeSeparateMapping(w io.Writer, path []string, m *Cand
 			if isTomlArrayOfTables(v) {
 				key := tomlDottedKey(append(append([]string{}, path...), k))
 				for i, it := range v.Content {
-					te.startSection(it, i == 0)
+					te.startArrayElement(v, i, i == 0)
 					if _, err := w.Write([]byte("[[" + key + "]]\n")); err != nil {
 						return err
 					}
 					if err := te.encodeMappingBodyWithPath(w, append(append([]string{}, path...), k), it); err != nil {
 						return err
 					}
+					te.endArrayElement()
 				}
 			} else {
 				// Regular array attribute under the current table path
@@ -703,14 +755,15 @@ func (te *tomlEncoder) encodeMappingBodyWithPath(w io.Writer, path []string, m *
 		if v.Kind == SequenceNode {
 			if isTomlArrayOfTables(v) {
 				dotted := tomlDottedKey(append(append([]string{}, path...), k))
-				for _, it := range v.Content {
-					te.startSection(it, false)
+				for j, it := range v.Content {
+					te.startArrayElement(v, j, false)
 					if _, err := w.Write([]byte("[[" + dotted + "]]\n")); err != nil {
 						return err
 					}
 					if err := te.encodeMappingBodyWithPath(w, append(append([]string{}, path...), k), it); err != nil {
 						return err
 					}
+					te.endArrayElement()
 				}
 			}
 		}

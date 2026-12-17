@@ -395,12 +395,38 @@ version = "4.5.*"
 name = "demo"
 `
 
+var splitArrayTableOrder = `[[items]]
+name = "first"
+
+[other]
+value = 1
+
+[[items]]
+name = "second"
+`
+
 var tomlScenarios = []formatScenario{
 	{
 		skipDoc:      true,
 		description:  "Issue #2853: roundtrip keeps the source order of split tables",
 		input:        rtSplitTableOrder,
 		expected:     rtSplitTableOrder,
+		scenarioType: "roundtrip",
+	},
+	{
+		skipDoc:      true,
+		description:  "Issue #2853: a new table stays with its array of tables entry",
+		input:        splitArrayTableOrder,
+		expression:   `.items[1].details = {"value": 3}`,
+		expected:     "[[items]]\nname = \"first\"\n\n[other]\nvalue = 1\n\n[[items]]\nname = \"second\"\n\n[items.details]\nvalue = 3\n",
+		scenarioType: "roundtrip",
+	},
+	{
+		skipDoc:      true,
+		description:  "Issue #2853: a copied source table keeps its array of tables entry",
+		input:        splitArrayTableOrder,
+		expression:   `.items[1] += {"copy": .other}`,
+		expected:     "[[items]]\nname = \"first\"\n[[items]]\nname = \"second\"\n\n[items.copy]\nvalue = 1\n\n[other]\nvalue = 1\n",
 		scenarioType: "roundtrip",
 	},
 	{
